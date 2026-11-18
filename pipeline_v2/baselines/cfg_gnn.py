@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from _base import load, save_preds
+from _base import ROOT, load, save_preds
 
 MAX_NODES = 4000
 
@@ -97,16 +97,32 @@ def main():
             tot += loss.item() * len(b)
         return tot / len(idx)
 
-    best, wait, state = np.inf, 0, None
-    for ep in range(args.epochs):
+    # per-epoch checkpoint (results/ is mirrored to S3), so a spot reclaim resumes
+    # from the last finished epoch instead of restarting a multi-hour run
+    ckpt = ROOT / "results" / "baselines" / "cfg_gnn" / f"seed{args.seed}" / "ckpt.pt"
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    best, wait, state, start, stopped = np.inf, 0, None, 0, False
+    if ckpt.exists():
+        c = torch.load(ckpt, map_location=dev, weights_only=False)
+        model.load_state_dict(c["model"]); opt.load_state_dict(c["opt"])
+        best, wait, state, start, stopped = c["best"], c["wait"], c["state"], c["ep"], c["stopped"]
+        np.random.set_state(c["np_rng"]); torch.set_rng_state(c["torch_rng"])
+        print(f"resumed from epoch {start} (best val {best:.4f}{', early-stopped' if stopped else ''})", flush=True)
+    for ep in range(start, args.epochs):
+        if stopped:
+            break
         tl, vl = run(tr, True), run(va, False)
         print(f"ep {ep + 1} train {tl:.4f} val {vl:.4f}", flush=True)
         if vl < best - 1e-4:
             best, wait, state = vl, 0, {k: v.detach().clone() for k, v in model.state_dict().items()}
         else:
             wait += 1
-            if wait >= args.patience:
-                break
+        stopped = wait >= args.patience
+        tmp = ckpt.with_suffix(".tmp")
+        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "best": best, "wait": wait,
+                    "state": state, "ep": ep + 1, "stopped": stopped,
+                    "np_rng": np.random.get_state(), "torch_rng": torch.get_rng_state()}, tmp)
+        tmp.replace(ckpt)
     model.load_state_dict(state)
     model.eval()
     N = len(y)
