@@ -45,6 +45,8 @@ def main():
     ap.add_argument("stage", choices=["extract", "safe", "idle"])
     ap.add_argument("count", type=int, nargs="?", default=1)
     ap.add_argument("--types", nargs="+", default=TYPES)
+    ap.add_argument("--on-demand", action="store_true",
+                    help="regular (non-spot) instances: never reclaimed, ~2x the price")
     ap.add_argument("--keep", action="store_true", help="watch and replace reclaimed workers until the stage is done")
     ap.add_argument("--every", type=int, default=300, help="seconds between checks in --keep mode")
     args = ap.parse_args()
@@ -94,11 +96,14 @@ def main():
             subs = [s for s in subnets if s["AvailabilityZone"] not in used] or subnets
             overrides = [{"InstanceType": t, "SubnetId": s["SubnetId"]} for t in args.types for s in subs]
             try:
+                market = ({"OnDemandOptions": {"AllocationStrategy": "lowest-price"}} if args.on_demand else
+                          {"SpotOptions": {"AllocationStrategy": "price-capacity-optimized"}})
                 r = ec2.create_fleet(
                     Type="instant",
-                    SpotOptions={"AllocationStrategy": "price-capacity-optimized"},
                     LaunchTemplateConfigs=[{"LaunchTemplateSpecification": lt, "Overrides": overrides}],
-                    TargetCapacitySpecification={"TotalTargetCapacity": 1, "DefaultTargetCapacityType": "spot"},
+                    TargetCapacitySpecification={"TotalTargetCapacity": 1, "DefaultTargetCapacityType":
+                                                 "on-demand" if args.on_demand else "spot"},
+                    **market,
                 )
             except ClientError as e:
                 print("create_fleet failed:", e.response["Error"]["Code"], e.response["Error"]["Message"][:150])
@@ -115,6 +120,8 @@ def main():
             if not ok:
                 errs = Counter(e.get("ErrorCode", "?") for e in r.get("Errors", []))
                 print("no worker launched this round:", dict(errs), flush=True)
+                if "VcpuLimitExceeded" in errs:
+                    print("  (on-demand vCPU quota too low: Service Quotas > EC2 > 'Running On-Demand Standard instances')")
                 if "MaxSpotInstanceCountExceeded" in errs:
                     print("  (spot quota full - reclaimed workers can count for ~10 min)")
                 break
