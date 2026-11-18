@@ -9,6 +9,8 @@ together. EC2 Fleet with the "price-capacity-optimized" strategy ranks every
     python infra/launch_fleet.py extract 3             # launch 3 now
     python infra/launch_fleet.py extract 3 --keep      # ...and keep 3 alive until the stage is done
     python infra/launch_fleet.py safe 1 --keep
+    python infra/launch_fleet.py experiments --keep    # one box running all experiments; relaunched
+                                                       # after every spot reclaim until EXPERIMENTS_DONE
 
 Workers are spread over different zones (one fleet call per worker, each
 avoiding the zones already used), so one crowded pool can't reclaim them all.
@@ -42,7 +44,7 @@ AMI_PARAM = "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=["extract", "safe", "idle"])
+    ap.add_argument("stage", choices=["extract", "safe", "idle", "experiments"])
     ap.add_argument("count", type=int, nargs="?", default=1)
     ap.add_argument("--types", nargs="+", default=TYPES)
     ap.add_argument("--on-demand", action="store_true",
@@ -59,7 +61,8 @@ def main():
     ec2 = boto3.client("ec2", region_name=REGION)
     ami = boto3.client("ssm", region_name=REGION).get_parameter(Name=AMI_PARAM)["Parameter"]["Value"]
     ud = (Path(__file__).resolve().parent / "bootstrap.sh").read_text()
-    ud = ud.replace("__BUCKET__", bucket).replace("__STAGE__", args.stage).replace("__REPO__", repo)
+    boot_stage = "idle" if args.stage == "experiments" else args.stage   # experiments = idle box + SSM command
+    ud = ud.replace("__BUCKET__", bucket).replace("__STAGE__", boot_stage).replace("__REPO__", repo)
 
     lt_name = f"moe-{args.stage}"
     data = {
@@ -91,7 +94,7 @@ def main():
 
     def launch(n, avoid_zones=()):
         """Launch n workers, one fleet call each, each in a zone not used yet."""
-        used, got = set(avoid_zones), 0
+        used, got = set(avoid_zones), []
         for _ in range(n):
             subs = [s for s in subnets if s["AvailabilityZone"] not in used] or subnets
             overrides = [{"InstanceType": t, "SubnetId": s["SubnetId"]} for t in args.types for s in subs]
@@ -115,7 +118,7 @@ def main():
                     z = zone.get(o.get("SubnetId"), "?")
                     print(f"launched {iid}  {o['InstanceType']:12s} {z}", flush=True)
                     used.add(z)
-                    got += 1
+                    got.append(iid)
                     ok = True
             if not ok:
                 errs = Counter(e.get("ErrorCode", "?") for e in r.get("Errors", []))
@@ -127,10 +130,77 @@ def main():
                 break
         return got
 
+    ssm = boto3.client("ssm", region_name=REGION)
+    exp_cmds = [
+        "until grep -qE '^(idle: connect|BOOTSTRAP FAILED$)' /var/log/moe-bootstrap.log 2>/dev/null; do sleep 30; done",
+        "if grep -q '^BOOTSTRAP FAILED$' /var/log/moe-bootstrap.log; then tail -40 /var/log/moe-bootstrap.log; exit 1; fi",
+        "cd /opt/moe/repo && git pull -q",
+        "systemd-run --unit=moe-exp bash -c 'bash /opt/moe/repo/pipeline_v2/infra/remote_experiments.sh "
+        f"{bucket} > /var/log/moe-exp.log 2>&1'",
+        "systemd-run --unit=moe-autoterm bash -c 'sleep 300; while systemctl is-active --quiet moe-exp; "
+        "do sleep 60; done; sleep 120; shutdown -h now'",
+    ]
+
+    def start_experiments(iid, wait_s=1500):
+        """Wait for the box to register with SSM, then send the experiment command."""
+        t0 = time.time()
+        while time.time() - t0 < wait_s:
+            st = ec2.describe_instances(InstanceIds=[iid])["Reservations"][0]["Instances"][0]["State"]["Name"]
+            if st not in ("pending", "running"):
+                print(f"{iid} is {st} before it came online - will retry", flush=True)
+                return False
+            info = ssm.describe_instance_information(
+                Filters=[{"Key": "InstanceIds", "Values": [iid]}])["InstanceInformationList"]
+            if info and info[0]["PingStatus"] == "Online":
+                cmd = ssm.send_command(InstanceIds=[iid], DocumentName="AWS-RunShellScript",
+                                       Parameters={"commands": exp_cmds, "executionTimeout": ["3600"]})
+                print(f"{iid} online - experiments command sent ({cmd['Command']['CommandId']})", flush=True)
+                return True
+            time.sleep(20)
+        print(f"{iid} did not come online in {wait_s // 60} min", flush=True)
+        return False
+
     if not args.keep:
-        n = launch(args.count)
-        print(f"{n}/{args.count} workers launched")
+        ids = launch(1 if args.stage == "experiments" else args.count)
+        if args.stage == "experiments":
+            for iid in ids:
+                start_experiments(iid)
+        print(f"{len(ids)}/{args.count} workers launched")
         return
+
+    def live_workers():
+        res = ec2.describe_instances(Filters=[
+            {"Name": "tag:Name", "Values": [f"moe-{args.stage}"]},
+            {"Name": "instance-state-name", "Values": ["pending", "running"]}])
+        inst = [i for r in res["Reservations"] for i in r["Instances"]]
+        return len(inst), {i["Placement"]["AvailabilityZone"] for i in inst}
+
+    if args.stage == "experiments":
+        # ---- watcher: keep one experiment box alive until the log says EXPERIMENTS_DONE
+        s3 = boto3.client("s3", region_name=REGION)
+        print("watching experiments: one box, relaunched after every reclaim (Ctrl-C stops watching only)", flush=True)
+        last_zones = set()
+        while True:
+            try:
+                log = s3.get_object(Bucket=bucket, Key="v2/results/experiments.log")["Body"].read().decode()
+            except ClientError:
+                log = ""
+            n_done = sum(1 for ln in log.splitlines() if ln.startswith("done "))
+            alive, zones = live_workers()
+            last_zones = zones or last_zones
+            print(f"{time.strftime('%H:%M')}  runs done (current box) {n_done}  boxes {alive}", flush=True)
+            if "EXPERIMENTS_DONE" in log:
+                print("experiments complete - the box terminates itself; watcher exits")
+                return
+            if "EXPERIMENTS_FAILED" in log:
+                print("experiments FAILED - not relaunching. Last lines of the log:")
+                print("\n".join(log.splitlines()[-15:]))
+                return
+            if alive == 0:
+                # avoid the zone that was just reclaimed; AWS picks the safest pool among the rest
+                for iid in launch(1, avoid_zones=last_zones):
+                    start_experiments(iid)
+            time.sleep(args.every)
 
     # ---- watcher: keep `count` workers alive while unclaimed chunks remain
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -144,13 +214,6 @@ def main():
 
     def names(prefix):
         return {k.rsplit("/", 1)[-1] for k in s3io.list_keys(bucket, prefix, REGION) if k.endswith(".parquet")}
-
-    def live_workers():
-        res = ec2.describe_instances(Filters=[
-            {"Name": "tag:Name", "Values": [f"moe-{args.stage}"]},
-            {"Name": "instance-state-name", "Values": ["pending", "running"]}])
-        inst = [i for r in res["Reservations"] for i in r["Instances"]]
-        return len(inst), {i["Placement"]["AvailabilityZone"] for i in inst}
 
     print(f"watching stage {args.stage}: keep {args.count} workers until every chunk is done (Ctrl-C to stop watching)")
     while True:
