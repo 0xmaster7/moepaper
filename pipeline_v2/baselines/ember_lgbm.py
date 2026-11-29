@@ -24,6 +24,7 @@ def main():
     ap.add_argument("--split", default=None)
     ap.add_argument("--rounds", type=int, default=1000)
     ap.add_argument("--tags", action="store_true")
+    ap.add_argument("--out", default=None, help="results folder (default results/baselines)")
     args = ap.parse_args()
     cfg, split, D, tr, va, te = load(args.split)
     X, y, Y = D["X_ember"], D["y"], D["Y_type"]
@@ -44,7 +45,9 @@ def main():
                            valid_sets=[lgb.Dataset(X[mva], Y[mva, j])],
                            callbacks=[lgb.early_stopping(50, verbose=False)])
             tag_scores[:, j] = mj.predict(X, num_iteration=mj.best_iteration)
-    save_preds("ember_lgbm", args.seed, split, D, score, tag_scores)
+    kw = {"out": args.out} if args.out else {}
+    p = save_preds("ember_lgbm", args.seed, split, D, score, tag_scores, **kw)
+    model.save_model(str(p.with_name("model.txt")), num_iteration=model.best_iteration)   # for evasion scoring
 
 
 if __name__ == "__main__":

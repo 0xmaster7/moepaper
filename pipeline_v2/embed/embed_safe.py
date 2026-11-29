@@ -7,6 +7,7 @@ box (GPU optional) and only reads/writes small parquet files on S3.
     python embed/embed_safe.py                    # all feature chunks not yet embedded
     python embed/embed_safe.py --local-in out/features_local.parquet --local-out out/
     python embed/embed_safe.py ... --mock         # no TensorFlow: random projection (tests only)
+    python embed/embed_safe.py --in-prefix v2/evasion/features/ --out-prefix v2/evasion/emb_safe/ --lease-dir F/
 
 safe.pb + word2id.json: run safe_final/download_model.sh once, or copy them
 from s3://<bucket>/assets/ (see RUNBOOK).
@@ -73,8 +74,11 @@ def embed_table(tbl, model, batch):
             np.add.at(sums, owner[s:s + batch], e)
             np.add.at(cnt, owner[s:s + batch], 1)
     out = [(sums[i] / cnt[i]).astype(np.float32).tolist() if cnt[i] else None for i in range(len(shas))]
-    return pa.table({"sha256": shas, "safe": pa.array(out, pa.list_(pa.float32())),
-                     "safe_n_funcs": pa.array(cnt.astype(np.int32))})
+    cols = {"sha256": shas, "safe": pa.array(out, pa.list_(pa.float32())),
+            "safe_n_funcs": pa.array(cnt.astype(np.int32))}
+    if "perturb" in tbl.column_names:                  # evasion rows: same sha, several versions
+        cols["perturb"] = tbl.column("perturb")
+    return pa.table(cols)
 
 
 def main():
@@ -83,6 +87,9 @@ def main():
     ap.add_argument("--local-in")
     ap.add_argument("--local-out")
     ap.add_argument("--mock", action="store_true")
+    ap.add_argument("--in-prefix", default=None, help="default: features_prefix")
+    ap.add_argument("--out-prefix", default=None, help="default: safe_prefix")
+    ap.add_argument("--lease-dir", default="B/")
     args = ap.parse_args()
     cfg = load_config()
     model = SafeModel(args.model, mock=args.mock)
@@ -94,14 +101,17 @@ def main():
         return
     bucket, region = cfg["s3"]["bucket"], cfg["s3"]["region"]
     wid = f"{socket.gethostname()}-{os.getpid()}"
-    for key in sorted(s3io.list_keys(bucket, cfg["s3"]["features_prefix"], region)):
+    in_prefix = args.in_prefix or cfg["s3"]["features_prefix"]
+    out_prefix = args.out_prefix or cfg["s3"]["safe_prefix"]
+    for key in sorted(k for k in s3io.list_keys(bucket, in_prefix, region) if k.endswith(".parquet")):
         name = key.rsplit("/", 1)[-1]
-        out_key = cfg["s3"]["safe_prefix"] + name
-        lease = cfg["s3"]["leases_prefix"] + "B/" + name + ".json"
+        out_key = out_prefix + name
+        lease = cfg["s3"]["leases_prefix"] + args.lease_dir + name + ".json"
         if s3io.exists(bucket, out_key, region) or not s3io.acquire_lease(bucket, lease, wid, region=region):
             continue
         try:
-            tbl = s3io.read_parquet(bucket, key, region, columns=["sha256", "safe_tokens"])
+            cols = ["sha256", "safe_tokens"] + (["perturb"] if "evasion" in in_prefix else [])
+            tbl = s3io.read_parquet(bucket, key, region, columns=cols)
             s3io.write_parquet(embed_table(tbl, model, batch), bucket, out_key, region)
             print("embedded", name, flush=True)
         finally:

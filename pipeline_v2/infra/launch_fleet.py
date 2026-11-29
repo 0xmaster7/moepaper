@@ -11,6 +11,7 @@ together. EC2 Fleet with the "price-capacity-optimized" strategy ranks every
     python infra/launch_fleet.py safe 1 --keep
     python infra/launch_fleet.py experiments --keep    # one box running all experiments; relaunched
                                                        # after every spot reclaim until EXPERIMENTS_DONE
+    python infra/launch_fleet.py experiments --keep --script remote_round2.sh --log round2.log --marker ROUND2
 
 Workers are spread over different zones (one fleet call per worker, each
 avoiding the zones already used), so one crowded pool can't reclaim them all.
@@ -50,6 +51,9 @@ def main():
     ap.add_argument("--on-demand", action="store_true",
                     help="regular (non-spot) instances: never reclaimed, ~2x the price")
     ap.add_argument("--keep", action="store_true", help="watch and replace reclaimed workers until the stage is done")
+    ap.add_argument("--script", default="remote_experiments.sh", help="experiments: script in infra/ to run")
+    ap.add_argument("--log", default="experiments.log", help="experiments: log name under v2/results/")
+    ap.add_argument("--marker", default="EXPERIMENTS", help="experiments: <MARKER>_DONE / <MARKER>_FAILED")
     ap.add_argument("--every", type=int, default=300, help="seconds between checks in --keep mode")
     args = ap.parse_args()
     try:
@@ -135,8 +139,9 @@ def main():
         "until grep -qE '^(idle: connect|BOOTSTRAP FAILED$)' /var/log/moe-bootstrap.log 2>/dev/null; do sleep 30; done",
         "if grep -q '^BOOTSTRAP FAILED$' /var/log/moe-bootstrap.log; then tail -40 /var/log/moe-bootstrap.log; exit 1; fi",
         "cd /opt/moe/repo && git pull -q",
-        "systemd-run --unit=moe-exp bash -c 'bash /opt/moe/repo/pipeline_v2/infra/remote_experiments.sh "
-        f"{bucket} > /var/log/moe-exp.log 2>&1'",
+        "systemd-run --unit=moe-exp bash -c 'bash /opt/moe/repo/pipeline_v2/infra/" + args.script +
+        (f" {bucket} > /var/log/moe-exp.log 2>&1'" if args.script == "remote_experiments.sh" else
+         f" {bucket} {args.log} > /var/log/moe-{args.log} 2>&1'"),
         "systemd-run --unit=moe-autoterm bash -c 'sleep 300; while systemctl is-active --quiet moe-exp; "
         "do sleep 60; done; sleep 120; shutdown -h now'",
     ]
@@ -182,17 +187,17 @@ def main():
         last_zones = set()
         while True:
             try:
-                log = s3.get_object(Bucket=bucket, Key="v2/results/experiments.log")["Body"].read().decode()
+                log = s3.get_object(Bucket=bucket, Key=f"v2/results/{args.log}")["Body"].read().decode()
             except ClientError:
                 log = ""
             n_done = sum(1 for ln in log.splitlines() if ln.startswith("done "))
             alive, zones = live_workers()
             last_zones = zones or last_zones
             print(f"{time.strftime('%H:%M')}  runs done (current box) {n_done}  boxes {alive}", flush=True)
-            if "EXPERIMENTS_DONE" in log:
+            if f"{args.marker}_DONE" in log:
                 print("experiments complete - the box terminates itself; watcher exits")
                 return
-            if "EXPERIMENTS_FAILED" in log:
+            if f"{args.marker}_FAILED" in log:
                 print("experiments FAILED - not relaunching. Last lines of the log:")
                 print("\n".join(log.splitlines()[-15:]))
                 return

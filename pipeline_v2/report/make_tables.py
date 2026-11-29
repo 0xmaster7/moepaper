@@ -55,10 +55,12 @@ def main():
             ev = base[name]
             rows.append([label] + [ms([get(e, ("detection",) + k) for e in ev]) for k in DET]
                         + [ms([e.get("coverage_test") for e in ev])])
-    if "moe_full" in runs:
-        for blk, label in (("detection_head", "MoE (classifier head)"), ("detection_knn", "MoE (FAISS kNN)"),
-                           ("detection_fused", "MoE (head + kNN)")):
-            rows.append([label] + [ms([get(e, (blk,) + k) for e in runs["moe_full"]]) for k in DET] + ["1.000"])
+    for run, tag in (("moe_full", "MoE"), ("e4_moe_full", "MoE + EMBER expert")):
+        if run not in runs:
+            continue
+        for blk, label in (("detection_head", f"{tag} (classifier head)"), ("detection_knn", f"{tag} (FAISS kNN)"),
+                           ("detection_fused", f"{tag} (head + kNN)")):
+            rows.append([label] + [ms([get(e, (blk,) + k) for e in runs[run]]) for k in DET] + ["1.000"])
     md += ["## Detection\n", table(rows, ["Model", "Acc", "ROC-AUC", "PR-AUC", "TPR@FPR=1e-3", "TPR@FPR=1e-2",
                                           "F1", "Test coverage"]),
            "\n_TPR@1e-3 is only meaningful with >= 10,000 benign test samples (see `reliable@` flags in eval.json)._\n"]
@@ -73,17 +75,19 @@ def main():
                              ("malconv2_zeroshot", "tags_knn", "kNN on MalConv2 embedding")):
         if name in base and any(blk in e for e in base[name]):
             rows.append([label] + [ms([get(e, (blk, k)) for e in base[name]]) for k in ("micro_f1", "macro_f1", "mAP")])
-    if "moe_full" in runs:
-        rows.append(["MoE kNN tag voting"] + [ms([get(e, ("tags_knn", k)) for e in runs["moe_full"]])
-                                              for k in ("micro_f1", "macro_f1", "mAP")])
+    for run, label in (("moe_full", "MoE kNN tag voting"), ("e4_moe_full", "MoE + EMBER expert kNN tag voting")):
+        if run in runs:
+            rows.append([label] + [ms([get(e, ("tags_knn", k)) for e in runs[run]])
+                                   for k in ("micro_f1", "macro_f1", "mAP")])
     md += ["\n## Behaviour-tag prediction (tagged test malware)\n", table(rows, ["Model", "micro-F1", "macro-F1", "mAP"])]
 
     # ---- retrieval
     rows = []
     srcs = [(n, base[n], lbl) for n, lbl in (("malconv2_zeroshot", "MalConv2 embedding"),
                                              ("sorel_ffnn", "FFNN embedding"), ("cfg_gnn", "GIN embedding")) if n in base]
-    if "moe_full" in runs:
-        srcs.append(("moe_full", runs["moe_full"], "MoE h (gate_retr)"))
+    for run, label in (("moe_full", "MoE h (gate_retr)"), ("e4_moe_full", "MoE + EMBER expert h")):
+        if run in runs:
+            srcs.append((run, runs[run], label))
     for _, ev, lbl in srcs:
         if not any("behaviour_retrieval" in e for e in ev):
             continue
@@ -106,7 +110,13 @@ def main():
     md += ["\n## Ablations\n", table(rows, ["Variant", "seeds", "Head ROC-AUC", "Head TPR@1e-2", "kNN Acc@1",
                                             "Tag P@1", "Tag micro-F1"])]
 
-    # ---- triage + gates (seed 42 of the full model)
+    # ---- triage + gates (seed 42 of the full model; and of the EMBER-expert model)
+    e4 = next((e for e in runs.get("e4_moe_full", []) if e["run"].endswith("seed42")), None)
+    if e4 and "gates" in e4:
+        rows = [[p, str(v["n"]), ", ".join(f"{x:.3f}" for x in v["gate_bin"]),
+                 ", ".join(f"{x:.3f}" for x in v["gate_retr"])] for p, v in e4["gates"].items()]
+        md += ["\n## Gate weights, MoE + EMBER expert (MalConv, SAFE, Graph, EMBER)\n",
+               table(rows, ["Pattern", "n", "gate_bin", "gate_retr"])]
     full = next((e for e in runs.get("moe_full", []) if e["run"].endswith("seed42")), None)
     if full:
         tri = full["triage"]
@@ -130,6 +140,9 @@ def main():
     cov = Path(load_config()["dataset"]["local_dir"]) / "coverage.md"
     if cov.exists():
         md += ["\n## Expert coverage\n", cov.read_text()]
+    for f, title in (("evasion.md", "Evasion robustness"), ("novelty_analysis.md", None)):
+        if (RES / f).exists():
+            md += [f"\n## {title}\n" if title else "\n", (RES / f).read_text()]
     RES.mkdir(exist_ok=True)
     (RES / "tables.md").write_text("\n".join(md) + "\n")
     print((RES / "tables.md").read_text())

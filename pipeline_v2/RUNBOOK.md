@@ -237,3 +237,15 @@ If node2vec happens to score higher, still keep LDP as the main model and say wh
 | `report/make_tables.py` | `results/tables.md` |
 | `infra/*` | bootstrap, spot launcher, IAM policy |
 | `tests/smoke_test.py` | end-to-end check on synthetic data (no AWS) |
+
+## Round 2: EMBER expert + evasion robustness
+
+1. Mac: `python data/03_evasion_manifest.py` (1000 test malware x 5 perturbation kinds -> `v2/evasion/chunks/`; metadata only).
+2. Mac: `caffeinate -i python infra/launch_fleet.py experiments --keep --script remote_round2.sh --log round2.log --marker ROUND2 --types ...`
+   The box runs `infra/remote_round2.sh`: evasion features -> SAFE -> `run_ablations.py --set ember4` (own dropout sweep on VAL)
+   -> LightGBM/FFNN copies with saved weights (`results/evasion_models/`) -> `eval/evasion_eval.py` -> `make_tables.py`.
+   Resumable after spot reclaims; ends with `ROUND2_DONE` in `v2/results/round2.log`.
+3. Mac: `aws s3 sync s3://<bucket>/v2/results/ results/ --exclude "*.npz" --exclude "*.pt"`; read `results/evasion.md` and `results/tables.md`.
+
+Perturbations (`common/perturb.py`, static only, never executed): benign overlay, a new non-executable benign section,
+header edits (timestamp, checksum, section names, Rich header), and all combined. `none` re-extracts the unmodified file as a control.

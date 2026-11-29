@@ -5,6 +5,8 @@ anything with an eval.json is skipped.
     python ablations/run_ablations.py                     # 2) full grid x seeds + baselines
     python ablations/run_ablations.py --only moe_full abl_concat
     python ablations/run_ablations.py --jobs 4            # 4 runs at once, 1/4 of the CPU threads each
+    python ablations/run_ablations.py --set ember4 --sweep-dropout   # same, MoE with EMBER as a 4th expert
+    python ablations/run_ablations.py --set ember4 --jobs 6 --skip-baselines
     python report/make_tables.py                          # 3) tables
 
 The dropout sweep reads VALIDATION outputs only; put the chosen value in
@@ -40,6 +42,19 @@ VARIANTS = {
     "expert_safe":          ["--fusion", "expert:1"],
     "expert_graph":         ["--fusion", "expert:2"],
 }
+# MoE with EMBER as a 4th expert ("e4_"): same protocol, own dropout sweep
+E4 = ["--ember-expert"]
+VARIANTS_EMBER4 = {
+    "e4_moe_full":             E4,
+    "e4_single_gate":          E4 + ["--fusion", "single_gate"],
+    "e4_concat":               E4 + ["--fusion", "concat"],
+    "e4_mean":                 E4 + ["--fusion", "mean"],
+    "e4_gate_masks_only":      E4 + ["--gate-input", "masks"],
+    "e4_gate_ember_only":      E4 + ["--gate-input", "ember"],
+    "e4_no_expert_dropout":    E4 + ["--expert-dropout", "0"],
+    "e4_expert_ember":         E4 + ["--fusion", "expert:3"],
+}
+SETS = {"base": (VARIANTS, "", []), "ember4": (VARIANTS_EMBER4, "_ember4", E4)}
 BASELINES = {
     "ember_lgbm": ["baselines/ember_lgbm.py", "--tags"],
     "sorel_ffnn": ["baselines/sorel_ffnn.py"],
@@ -63,6 +78,7 @@ def val_prauc(run_dir, cfg):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sweep-dropout", action="store_true")
+    ap.add_argument("--set", default="base", choices=list(SETS), help="which family of MoE variants")
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--skip-baselines", action="store_true")
     ap.add_argument("--jobs", type=int, default=1, help="runs in parallel (each gets cpu_count/jobs threads)")
@@ -70,26 +86,28 @@ def main():
     args = ap.parse_args()
     cfg = load_config()
     runs = ROOT / "results" / "runs"
+    variants, suffix, set_extra = SETS[args.set]
 
     if args.sweep_dropout:
         res = {}
         for d in (0.0, 0.1, 0.2, 0.3, 0.4):
-            name = f"sweep_dropout_{d}"
+            name = f"sweep{suffix}_dropout_{d}"
             rd = runs / name / "seed42"
             if not (rd / "outputs.npz").exists():
-                sh(["model/train_moe.py", "--name", name, "--seed", "42", "--expert-dropout", str(d), *args.extra])
+                sh(["model/train_moe.py", "--name", name, "--seed", "42", "--expert-dropout", str(d),
+                    *set_extra, *args.extra])
             m = val_prauc(rd, cfg)
             res[d] = {"val_pr_auc": m["pr_auc"], "val_roc_auc": m["roc_auc"], "val_tpr@fpr=0.01": m["tpr@fpr=0.01"]}
             print(d, res[d])
         best = max(res, key=lambda k: res[k]["val_pr_auc"])
         (ROOT / "results").mkdir(exist_ok=True)
-        (ROOT / "results" / "dropout_sweep_val.json").write_text(json.dumps({"results": res, "best": best}, indent=1))
+        (ROOT / "results" / f"dropout_sweep_val{suffix}.json").write_text(json.dumps({"results": res, "best": best}, indent=1))
         print(f"\nbest expert dropout on VAL: {best}  -> set train.expert_dropout in config.yaml")
         return
 
     # ---- every (run, seed) is one task: [command, ...] executed in order; resumable
     tasks = []
-    for name, extra in VARIANTS.items():
+    for name, extra in variants.items():
         if args.only and name not in args.only:
             continue
         for seed in cfg["train"]["seeds"]:

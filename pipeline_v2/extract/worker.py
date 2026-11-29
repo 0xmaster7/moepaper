@@ -19,6 +19,11 @@ notice. Re-launching an instance simply continues where the fleet stopped.
     python extract/worker.py                       # process chunks until none left
     python extract/worker.py --max-chunks 1        # pilot: time one chunk
     python extract/worker.py --local-manifest m.parquet --local-out out/   # no S3 (tests)
+    python extract/worker.py --chunks-prefix v2/evasion/chunks/ --out-prefix v2/evasion/features/ --lease-dir E/
+
+Evasion experiment: a manifest row may carry `perturb` (common/perturb.py kind) and
+`donor_uris` (comma-separated benign files in your bucket). The perturbation is
+applied to the original bytes before step 2, so every expert sees the modified file.
 """
 import argparse
 import json
@@ -46,7 +51,7 @@ import pyarrow.parquet as pq                                # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from common import ember_feats, graph_feats, pe_parity, s3io   # noqa: E402
+from common import ember_feats, graph_feats, pe_parity, perturb, s3io   # noqa: E402
 from common.config import REPO, load_config                     # noqa: E402
 
 R2_SCRIPT = ROOT / "common" / "r2_extract.py"
@@ -119,6 +124,13 @@ def _run_r2(path, level, timeout, max_funcs, max_insn):
         return {"ok": False, "error": "bad-json"}
 
 
+def _donor(uris, region):
+    cache = _G.setdefault("donors", {})
+    if uris not in cache:
+        cache[uris] = b"".join(s3io.get_bytes(u, region) for u in uris.split(","))
+    return cache[uris]
+
+
 def process_row(row):
     cfg = _G["cfg"]
     ex = cfg["extract"]
@@ -126,13 +138,23 @@ def process_row(row):
            "ok_r2": False, "r2_level": "", "arch": "", "bits": 0, "n_funcs": 0, "n_nodes": 0,
            "n_edges": 0, "unk_rate": np.nan, "err": "", "secs": 0.0,
            "ember": None, "safe_tokens": None, "node_x": None, "edge_src": None, "edge_dst": None,
-           "ldp": None, "n2v": None, "malconv": None, "malconv_logit": None}
+           "ldp": None, "n2v": None, "malconv": None, "malconv_logit": None,
+           "perturb": row.get("perturb") or None, "perturb_ok": None}
     t0 = time.time()
     try:
         raw = s3io.get_sample_bytes(row, cfg["s3"]["region"])
         if not pe_parity.is_pe(raw):
             rec["err"] = "not-pe"
             return rec
+        kind = row.get("perturb")
+        if kind:
+            try:
+                raw = perturb.apply(raw, kind, _donor(row["donor_uris"], cfg["s3"]["region"]), row["sha256"])
+                rec["perturb_ok"] = True
+            except perturb.PerturbError as e:
+                rec["perturb_ok"] = False
+                rec["err"] = f"perturb:{e}"
+                return rec
         rec["ok_pe"] = True
         mv, av = pe_parity.model_view(raw), pe_parity.analysis_view(raw)
         del raw
@@ -201,6 +223,7 @@ SCHEMA = pa.schema([
     ("node_x", pa.list_(pa.list_(pa.float32()))), ("edge_src", pa.list_(pa.int32())),
     ("edge_dst", pa.list_(pa.int32())), ("ldp", pa.list_(pa.float32())), ("n2v", pa.list_(pa.float32())),
     ("malconv", pa.list_(pa.float32())), ("malconv_logit", pa.float32()),
+    ("perturb", pa.string()), ("perturb_ok", pa.bool_()),
 ])
 
 
@@ -253,6 +276,9 @@ def main():
     ap.add_argument("--local-manifest", default=None)
     ap.add_argument("--local-out", default=None)
     ap.add_argument("--vocab", default=str(REPO / "safe_final" / "data" / "i2v" / "word2id.json"))
+    ap.add_argument("--chunks-prefix", default=None, help="default: <manifests_prefix>chunks/")
+    ap.add_argument("--out-prefix", default=None, help="default: features_prefix")
+    ap.add_argument("--lease-dir", default="A/")
     args = ap.parse_args()
     cfg = load_config()
     # fail fast: a worker without EMBER would upload chunks with ember=0 that count as "done"
@@ -274,16 +300,17 @@ def main():
             return
 
         bucket, region = cfg["s3"]["bucket"], cfg["s3"]["region"]
-        chunks = sorted(k for k in s3io.list_keys(bucket, cfg["s3"]["manifests_prefix"] + "chunks/", region)
-                        if k.endswith(".parquet"))
+        chunks_prefix = args.chunks_prefix or cfg["s3"]["manifests_prefix"] + "chunks/"
+        out_prefix = args.out_prefix or cfg["s3"]["features_prefix"]
+        chunks = sorted(k for k in s3io.list_keys(bucket, chunks_prefix, region) if k.endswith(".parquet"))
         random.Random(wid).shuffle(chunks)                 # spread workers over the chunk list
         done = 0
         for key in chunks:
             if STOP.is_set() or (args.max_chunks and done >= args.max_chunks):
                 break
             name = key.rsplit("/", 1)[-1]
-            out_key = cfg["s3"]["features_prefix"] + name
-            lease = cfg["s3"]["leases_prefix"] + "A/" + name + ".json"
+            out_key = out_prefix + name
+            lease = cfg["s3"]["leases_prefix"] + args.lease_dir + name + ".json"
             if s3io.exists(bucket, out_key, region) or not s3io.acquire_lease(bucket, lease, wid, region=region):
                 continue
             try:

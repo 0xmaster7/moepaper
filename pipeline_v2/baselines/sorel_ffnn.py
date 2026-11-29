@@ -43,6 +43,7 @@ def main():
     ap.add_argument("--split", default=None)
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--patience", type=int, default=5)
+    ap.add_argument("--out", default=None, help="results folder (default results/baselines)")
     args = ap.parse_args()
     torch.manual_seed(args.seed); np.random.seed(args.seed)
     cfg, split, D, tr, va, te = load(args.split)
@@ -91,7 +92,11 @@ def main():
         for s in range(0, len(X), 4096):
             o = model(X[s:s + 4096].to(dev))
             S.append(torch.sigmoid(o["malware"]).cpu()); T.append(torch.sigmoid(o["tags"]).cpu()); Z.append(o["z"].cpu())
-    save_preds("sorel_ffnn", args.seed, split, D, torch.cat(S).numpy(), torch.cat(T).numpy(), torch.cat(Z).numpy())
+    kw = {"out": args.out} if args.out else {}
+    p = save_preds("sorel_ffnn", args.seed, split, D, torch.cat(S).numpy(), torch.cat(T).numpy(),
+                   torch.cat(Z).numpy(), **kw)
+    torch.save({"state_dict": model.state_dict(), "n_tags": int(Y.shape[1]), "counts": use_counts},
+               p.with_name("model.pt"))                                          # for evasion scoring
 
 
 if __name__ == "__main__":

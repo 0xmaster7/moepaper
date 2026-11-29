@@ -5,6 +5,7 @@ every sample, so evaluation never needs to reload a checkpoint.
     python model/train_moe.py --name abl_concat --fusion concat --seed 42
     python model/train_moe.py --name abl_masks_only --gate-input masks
     python model/train_moe.py --name abl_no_dropout --expert-dropout 0
+    python model/train_moe.py --name e4_moe_full --ember-expert      # EMBER as a 4th expert
 
 Outputs: results/runs/<name>/seed<seed>/{outputs.npz, model.pt, log.json}
 
@@ -74,12 +75,12 @@ def w_retr_schedule(ep, w_max, warm=15, ramp=20):
 
 
 def batch_loss(model, b, args, w_retr, train):
-    g, e0, e1, e2, m, y, Y = b
+    g, *E, m, y, Y = b
     if train and args.expert_dropout > 0:
         keep = (torch.rand_like(m) > args.expert_dropout).float()
         nm = m * keep
         m = torch.where(nm.sum(1, keepdim=True) == 0, m, nm)
-    out = model(g, [e0, e1, e2], m)
+    out = model(g, E, m)
     ce = F.cross_entropy(out["bin_logits"], y)
     loss = ce
     if out["p_retr"] is not None and args.fusion == "dual_gate":
@@ -97,8 +98,8 @@ def export(model, tensors, device, bs=1024):
     P, H, PB, PR = [], [], [], []
     n = tensors[0].shape[0]
     for s in range(0, n, bs):
-        g, e0, e1, e2, m = [t[s:s + bs].to(device) for t in tensors]
-        out = model(g, [e0, e1, e2], m)
+        g, *E, m = [t[s:s + bs].to(device) for t in tensors]
+        out = model(g, E, m)
         P.append(F.softmax(out["bin_logits"], -1)[:, 1].cpu())
         H.append(out["h"].cpu())
         if out["p_bin"] is not None:
@@ -121,6 +122,8 @@ def main():
     ap.add_argument("--gate-input", default="ember_masks", choices=["ember_masks", "masks", "ember"])
     ap.add_argument("--graph-expert", default=tc["graph_expert"], choices=["ldp", "node2vec"])
     ap.add_argument("--expert-dropout", type=float, default=tc["expert_dropout"])
+    ap.add_argument("--ember-expert", action="store_true",
+                    help="add EMBER (log-scaled, standardised) as a 4th expert, always available")
     ap.add_argument("--epochs", type=int, default=tc["epochs"])
     ap.add_argument("--lr", type=float, default=tc["lr"])
     ap.add_argument("--w-retr-max", type=float, default=tc["w_retr_max"])
@@ -134,6 +137,9 @@ def main():
     D, tr, va, te, experts, masks = load_data(cfg, args.split, args.graph_expert)
     y, Y = D["y"], D["Y_type"]
     Xg = ember_transform(D["X_ember"], tr)
+    if args.ember_expert:
+        experts = experts + [Xg]
+        masks = np.concatenate([masks, np.ones((len(masks), 1), np.float32)], 1)
     if args.gate_input == "masks":
         G = masks
     elif args.gate_input == "ember":
