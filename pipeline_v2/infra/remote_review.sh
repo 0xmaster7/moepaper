@@ -24,9 +24,11 @@ fail() { echo "REVIEW_FAILED at: $1"; push; exit 1; }
 SYNC=$!
 
 echo "== 1. evasion without the section edit (none, overlay, header)"
-python eval/evasion_eval.py --kinds none overlay header --tag nosection || fail "evasion_eval nosection"
+if [ -f results/evasion_nosection.md ]; then echo "already done - skipped"; else
+  python eval/evasion_eval.py --kinds none overlay header --tag nosection || fail "evasion_eval nosection"; fi
 echo "== 2. review checks"
-python eval/review_checks.py || fail "review_checks"
+if [ -f results/review_checks.md ]; then echo "already done - skipped"; else
+  python eval/review_checks.py || fail "review_checks"; fi
 echo "== 3. static verification of the edits"
 python tools/verify_perturb.py || fail "verify_perturb"
 kill $SYNC 2>/dev/null

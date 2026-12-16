@@ -83,7 +83,8 @@ def check(orig, new, kind, pe0, imp0, warn0, mapped0):
             not any(va and new_secs[0].VirtualAddress <= va < new_secs[0].VirtualAddress + new_secs[0].Misc_VirtualSize
                     for va, _ in d1)
     if kind in ("overlay", "combo"):
-        last = max(s.PointerToRawData + s.SizeOfRawData for s in pe1.sections)
+        last = max((s.PointerToRawData + s.SizeOfRawData for s in pe1.sections),
+                   default=pe1.OPTIONAL_HEADER.SizeOfHeaders)
         r["overlay"] = len(new) > len(orig) and last <= len(new) - perturb.payload_size(len(orig))
     return r
 
@@ -104,12 +105,14 @@ def main():
     n_kind = Counter()
     fails = defaultdict(list)
     signed = 0
+    no_sections = 0
     for i, row in enumerate(rows.to_dict("records")):
         orig = s3io.get_sample_bytes(row, region)
         try:
             pe0 = pefile.PE(data=orig, fast_load=True)
         except pefile.PEFormatError:
             continue
+        no_sections += int(len(pe0.sections) == 0)
         warn0 = set(pe0.get_warnings())
         imp0 = imports(pe0)
         try:
@@ -125,7 +128,13 @@ def main():
                 stats[kind]["not applicable"] += 1
                 continue
             n_kind[kind] += 1
-            for c, ok in check(orig, new, kind, pe0, imp0, warn0, mapped0).items():
+            try:
+                res = check(orig, new, kind, pe0, imp0, warn0, mapped0)
+            except Exception as e:  # noqa: BLE001 - one odd file must not stop the run
+                stats[kind]["check error"] += 1
+                fails[f"{kind}:check error ({type(e).__name__})"].append(row["sha256"])
+                continue
+            for c, ok in res.items():
                 stats[kind][c] += int(ok)
                 if not ok:
                     fails[f"{kind}:{c}"].append(row["sha256"])
@@ -142,6 +151,8 @@ def main():
                                                    (c == "overlay" and k in ("overlay", "combo"))) else "-"
                  for c in checks]
         lines.append(f"| {k} | {n_kind[k]} | {stats[k]['not applicable']} | " + " | ".join(cells) + " |")
+    lines.append("\nFiles with no sections in their header: " + str(no_sections) +
+                 "; checks that raised an error: " + json.dumps({k: stats[k]['check error'] for k in perturb.KINDS[1:]}))
     lines.append("\nFailures (first 5 hashes per check): " + json.dumps({k: v[:5] for k, v in fails.items()}))
     out = ROOT / "results"
     out.mkdir(exist_ok=True)
