@@ -126,10 +126,18 @@ def lgbm_scores(model_txt, D, ev):
 
 
 def main():
+    global KINDS
     ap = argparse.ArgumentParser()
     ap.add_argument("--local", default=None)
     ap.add_argument("--seeds", type=int, nargs="*")
+    ap.add_argument("--kinds", nargs="+", default=list(KINDS),
+                    help="keep samples that have all of these kinds (e.g. none overlay header: no section slot "
+                         "needed, so almost all 1,000 samples stay)")
+    ap.add_argument("--tag", default="", help="suffix for the output files, e.g. nosection")
     args = ap.parse_args()
+    KINDS = tuple(args.kinds)
+    assert KINDS[0] == "none", "the first kind must be none (the control)"
+    sfx = f"_{args.tag}" if args.tag else ""
     cfg = load_config()
     seeds = args.seeds or cfg["train"]["seeds"]
     d = Path(cfg["dataset"]["local_dir"])
@@ -141,7 +149,7 @@ def main():
 
     F = read_evasion(cfg, args.local)
     fails = F.groupby("perturb").apply(lambda g: int((g.perturb_ok == False).sum())).to_dict()   # noqa: E712
-    F = F[(F.perturb_ok == True) & F.ok_pe & F.ok_ember].reset_index(drop=True)                 # noqa: E712
+    F = F[(F.perturb_ok == True) & F.ok_pe & F.ok_ember & F.perturb.isin(KINDS)].reset_index(drop=True)  # noqa: E712
     full = F.groupby("sha256").perturb.nunique()
     keep_sha = set(full[full == len(KINDS)].index)                     # every kind available
     F = F[F.sha256.isin(keep_sha)].reset_index(drop=True)
@@ -284,17 +292,17 @@ def main():
               f"{r['ci95'][0]:+.4f} .. {r['ci95'][1]:+.4f} |" for r in boot]
     lines.append("\n_All models here are re-trained copies with saved weights (results/evasion_models), "
                  "so their clean numbers can differ slightly from the main tables._")
-    np.savez_compressed(ROOT / "results" / "evasion_flags.npz", sha256=F.sha256.to_numpy(), perturb=kinds,
+    np.savez_compressed(ROOT / "results" / f"evasion_flags{sfx}.npz", sha256=F.sha256.to_numpy(), perturb=kinds,
                         **{f"{n}|{sd}": f for (n, sd), f in flags.items()})
     md = "\n".join(lines)
     print(md)
     (ROOT / "results").mkdir(exist_ok=True)
-    (ROOT / "results" / "evasion.md").write_text(md + "\n")
-    (ROOT / "results" / "evasion.json").write_text(json.dumps({"n": len(keep_sha), "failures": fails,
+    (ROOT / "results" / f"evasion{sfx}.md").write_text(md + "\n")
+    (ROOT / "results" / f"evasion{sfx}.json").write_text(json.dumps({"n": len(keep_sha), "failures": fails,
                                                                "detection": rates, "evasion": evade,
                                                                "mcnemar": tests, "clean_bootstrap": boot},
                                                               indent=1))
-    print("wrote results/evasion.md and results/evasion.json")
+    print(f"wrote results/evasion{sfx}.md and results/evasion{sfx}.json")
 
 
 if __name__ == "__main__":
