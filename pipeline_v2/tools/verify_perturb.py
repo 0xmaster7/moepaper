@@ -53,7 +53,7 @@ def imports(pe):
     return [(e.dll, tuple((i.name, i.ordinal) for i in e.imports)) for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])]
 
 
-def check(orig, new, kind, pe0, imp0, warn0, mapped0):
+def check(orig, new, kind, pe0, imp0, warn0, mapped0, donor=b"", seed=""):
     r = {}
     try:
         pe1 = pefile.PE(data=new, fast_load=True)
@@ -72,9 +72,11 @@ def check(orig, new, kind, pe0, imp0, warn0, mapped0):
     r["imports"] = imports(pe1) == imp0
     if mapped0 is not None:
         m1 = pe1.get_memory_mapped_image()
-        r["mapped"] = all(mapped0[s.VirtualAddress:s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData)]
-                          == m1[s.VirtualAddress:s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData)]
-                          for s in pe0.sections)
+        def region(img, s):
+            n = max(s.Misc_VirtualSize, s.SizeOfRawData)
+            chunk = img[s.VirtualAddress:s.VirtualAddress + n]
+            return chunk + bytes(n - len(chunk))      # the loader zero-fills past the raw data
+        r["mapped"] = all(region(mapped0, s) == region(m1, s) for s in pe0.sections)
     if kind in ("section", "combo"):
         new_secs = pe1.sections[n0:]
         end0 = pe0.OPTIONAL_HEADER.SizeOfImage
@@ -85,7 +87,8 @@ def check(orig, new, kind, pe0, imp0, warn0, mapped0):
     if kind in ("overlay", "combo"):
         last = max((s.PointerToRawData + s.SizeOfRawData for s in pe1.sections),
                    default=pe1.OPTIONAL_HEADER.SizeOfHeaders)
-        r["overlay"] = len(new) > len(orig) and last <= len(new) - perturb.payload_size(len(orig))
+        base = len(orig) if kind == "overlay" else len(perturb.add_section(perturb.edit_header(orig, seed), donor, seed))
+        r["overlay"] = len(new) > base and last <= base
     return r
 
 
@@ -106,6 +109,7 @@ def main():
     fails = defaultdict(list)
     signed = 0
     no_sections = 0
+    truncated, trunc_sha = 0, []
     for i, row in enumerate(rows.to_dict("records")):
         orig = s3io.get_sample_bytes(row, region)
         try:
@@ -113,6 +117,10 @@ def main():
         except pefile.PEFormatError:
             continue
         no_sections += int(len(pe0.sections) == 0)
+        is_trunc = any(s.SizeOfRawData and s.PointerToRawData + s.SizeOfRawData > len(orig) for s in pe0.sections)
+        truncated += int(is_trunc)
+        if is_trunc:
+            trunc_sha.append(row["sha256"])
         warn0 = set(pe0.get_warnings())
         imp0 = imports(pe0)
         try:
@@ -129,7 +137,7 @@ def main():
                 continue
             n_kind[kind] += 1
             try:
-                res = check(orig, new, kind, pe0, imp0, warn0, mapped0)
+                res = check(orig, new, kind, pe0, imp0, warn0, mapped0, donor, row["sha256"])
             except Exception as e:  # noqa: BLE001 - one odd file must not stop the run
                 stats[kind]["check error"] += 1
                 fails[f"{kind}:check error ({type(e).__name__})"].append(row["sha256"])
@@ -151,6 +159,10 @@ def main():
                                                    (c == "overlay" and k in ("overlay", "combo"))) else "-"
                  for c in checks]
         lines.append(f"| {k} | {n_kind[k]} | {stats[k]['not applicable']} | " + " | ".join(cells) + " |")
+    lines.append(f"\nTruncated originals (a section's raw data runs past the end of the file): {truncated}; "
+                 "appended bytes land inside such a section, so these fail by construction.")
+    lines.append("Failures among non-truncated files: " + json.dumps(
+        {k: sum(1 for h in v if h not in set(trunc_sha)) for k, v in fails.items()}))
     lines.append("\nFiles with no sections in their header: " + str(no_sections) +
                  "; checks that raised an error: " + json.dumps({k: stats[k]['check error'] for k in perturb.KINDS[1:]}))
     lines.append("\nFailures (first 5 hashes per check): " + json.dumps({k: v[:5] for k, v in fails.items()}))
